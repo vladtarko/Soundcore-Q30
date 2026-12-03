@@ -1,0 +1,11 @@
+[Unit]
+Description=Set Soundcore Q30 to Normal mode when it connects
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/q30-mode watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

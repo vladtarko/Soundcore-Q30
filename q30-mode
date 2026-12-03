@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+import argparse
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from select import select
+
+CHANNEL = 6
+MAGIC_OUT = bytes.fromhex("08 ee 00 00 00")
+MAGIC_IN = bytes.fromhex("09 ff 00 00 01")
+
+MODES = {
+    "normal": (bytes([0x02, 0x00, 0x01, 0x00]), "Normal"),
+    "anc": (bytes([0x00, 0x01, 0x01, 0x00]), "Noise Cancelling"),
+    "transparency": (bytes([0x01, 0x00, 0x00, 0x00]), "Transparency"),
+}
+
+MODE_NAMES = {0: "anc", 1: "transparency", 2: "normal"}
+
+
+def checksum(data):
+    return sum(data) & 0xFF
+
+
+def build_packet(command, payload=b""):
+    length = len(MAGIC_OUT) + len(command) + 2 + len(payload) + 1
+    head = MAGIC_OUT + command + length.to_bytes(2, "little") + payload
+    return head + bytes([checksum(head)])
+
+
+def run(cmd, timeout=15):
+    try:
+        return subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout
+        ).stdout
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+
+
+def find_mac():
+    env = os.environ.get("Q30_MAC")
+    if env:
+        return env.upper()
+    for line in run(["bluetoothctl", "devices"]).splitlines():
+        match = re.match(r"Device ([0-9A-Fa-f:]{17}) (.+)", line)
+        if not match:
+            continue
+        name = match.group(2).lower()
+        if "q30" in name:
+            return match.group(1).upper()
+    return None
+
+
+def is_connected(mac):
+    info = run(["bluetoothctl", "info", mac])
+    return re.search(r"Connected:\s+yes", info) is not None
+
+
+def battery_percent(mac):
+    info = run(["bluetoothctl", "info", mac])
+    match = re.search(r"Battery Percentage:\s+0x[0-9a-fA-F]+\s+\((\d+)\)", info)
+    return int(match.group(1)) if match else None
+
+
+def ensure_connected(mac):
+    if is_connected(mac):
+        return True
+    run(["bluetoothctl", "connect", mac], timeout=20)
+    for _ in range(30):
+        if is_connected(mac):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def open_control(mac):
+    last_error = None
+    for _ in range(10):
+        sock = socket.socket(
+            socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM
+        )
+        sock.settimeout(3)
+        try:
+            sock.connect((mac, CHANNEL))
+            sock.setblocking(False)
+            return sock
+        except OSError as error:
+            last_error = error
+            sock.close()
+            time.sleep(0.3)
+    raise OSError(f"could not open RFCOMM channel {CHANNEL}: {last_error}")
+
+
+def drain(sock, timeout=0.3):
+    end = time.time() + timeout
+    while time.time() < end:
+        readable, _, _ = select([sock], [], [], max(0, end - time.time()))
+        if not readable:
+            continue
+        try:
+            if not sock.recv(4096):
+                return
+        except BlockingIOError:
+            continue
+        except OSError:
+            return
+
+
+def read_frames(sock, timeout=2.0):
+    buffer = b""
+    frames = []
+    end = time.time() + timeout
+    while time.time() < end:
+        readable, _, _ = select([sock], [], [], max(0, end - time.time()))
+        if not readable:
+            continue
+        try:
+            chunk = sock.recv(4096)
+        except BlockingIOError:
+            continue
+        except OSError:
+            break
+        if not chunk:
+            break
+        buffer += chunk
+        while True:
+            index = buffer.find(MAGIC_IN)
+            if index < 0:
+                buffer = buffer[-(len(MAGIC_IN) - 1):]
+                break
+            if index > 0:
+                buffer = buffer[index:]
+            if len(buffer) < 9:
+                break
+            length = int.from_bytes(buffer[7:9], "little")
+            if length < 10 or length > 4096:
+                buffer = buffer[1:]
+                continue
+            if len(buffer) < length:
+                break
+            frame = buffer[:length]
+            buffer = buffer[length:]
+            if checksum(frame[:-1]) == frame[-1]:
+                frames.append((frame[5:7], frame[9:-1]))
+    return frames
+
+
+def set_mode(mac, mode):
+    payload, label = MODES[mode]
+    sock = open_control(mac)
+    try:
+        drain(sock)
+        sock.send(build_packet(b"\x06\x81", payload))
+        frames = read_frames(sock, 2.0)
+    finally:
+        sock.close()
+    acked = any(command == b"\x06\x81" and not body for command, body in frames)
+    return acked, label
+
+
+def read_state(mac):
+    sock = open_control(mac)
+    try:
+        drain(sock)
+        sock.send(build_packet(b"\x01\x01"))
+        frames = read_frames(sock, 3.0)
+    finally:
+        sock.close()
+    for command, body in frames:
+        if command == b"\x01\x01" and len(body) >= 60:
+            mode = MODE_NAMES.get(body[35], "unknown")
+            firmware = body[39:44].decode("ascii", errors="replace")
+            serial = body[44:60].decode("ascii", errors="replace")
+            return {"mode": mode, "firmware": firmware, "serial": serial}
+    return None
+
+
+def notify(title, message, urgency="normal"):
+    subprocess.run(
+        ["notify-send", "-a", "Soundcore Q30", "-u", urgency, title, message],
+        check=False,
+        capture_output=True,
+    )
+
+
+def fail_no_ack(mac):
+    message = (
+        "Q30 did not acknowledge the command. The control channel is probably "
+        "held by your phone or the Soundcore app. Turn off phone Bluetooth or "
+        "force-stop the app, then try again."
+    )
+    print(message, file=sys.stderr)
+    notify("Q30 unavailable", message, urgency="critical")
+    return 2
+
+
+def command_status(mac):
+    state = read_state(mac)
+    if state is None:
+        return fail_no_ack(mac)
+    battery = battery_percent(mac)
+    print(f"Mode:     {MODES[state['mode']][1] if state['mode'] in MODES else 'Unknown'}")
+    print(f"Firmware: {state['firmware']}")
+    print(f"Serial:   {state['serial']}")
+    if battery is not None:
+        print(f"Battery:  {battery}%")
+    return 0
+
+
+def command_set(mac, mode, quiet=False):
+    acked, label = set_mode(mac, mode)
+    if not acked:
+        return fail_no_ack(mac)
+    if not quiet:
+        print(label)
+    notify("Sound mode", label)
+    return 0
+
+
+def command_menu(mac):
+    state = read_state(mac)
+    current = state["mode"] if state else "unknown"
+    labels = {
+        "normal": "Normal",
+        "anc": "Noise Cancelling",
+        "transparency": "Transparency",
+    }
+    rows = []
+    selected = None
+    for key in ("normal", "anc", "transparency"):
+        label = labels[key]
+        if key == current:
+            label += "  (current)"
+            selected = len(rows)
+        rows.append(label)
+    arguments = ["rofi", "-dmenu", "-i", "-p", "Q30 mode"]
+    if current in labels:
+        arguments += ["-mesg", f"Current: {labels[current]}"]
+    if selected is not None:
+        arguments += ["-selected-row", str(selected)]
+    result = subprocess.run(
+        arguments, input="\n".join(rows), capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        return 0
+    choice = result.stdout.strip().split("  (")[0]
+    for key, label in labels.items():
+        if choice == label:
+            return command_set(mac, key)
+    return 1
+
+
+def command_watch(mac, interval):
+    was_connected = is_connected(mac)
+    if was_connected:
+        command_set(mac, "normal", quiet=True)
+    while True:
+        now_connected = is_connected(mac)
+        if now_connected and not was_connected:
+            deadline = time.time() + 120
+            while time.time() < deadline:
+                acked, label = set_mode(mac, "normal")
+                if acked:
+                    notify("Sound mode", f"{label} (auto)")
+                    break
+                time.sleep(5)
+        was_connected = now_connected
+        time.sleep(interval)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Control Soundcore Q30 ambient sound mode over RFCOMM."
+    )
+    parser.add_argument(
+        "action",
+        choices=["menu", "normal", "anc", "transparency", "status", "watch"],
+    )
+    parser.add_argument("--mac", default=None)
+    parser.add_argument("--interval", type=float, default=2.0)
+    arguments = parser.parse_args()
+    mac = arguments.mac.upper() if arguments.mac else find_mac()
+
+    if arguments.action == "watch":
+        while mac is None:
+            time.sleep(arguments.interval)
+            mac = find_mac()
+        try:
+            command_watch(mac, arguments.interval)
+        except KeyboardInterrupt:
+            return 0
+        return 0
+
+    if mac is None:
+        print(
+            "Could not find a Soundcore Q30. Pair it first or set Q30_MAC.",
+            file=sys.stderr,
+        )
+        notify(
+            "Q30 not found",
+            "Pair the headphones first or set Q30_MAC.",
+            urgency="critical",
+        )
+        return 1
+
+    if not ensure_connected(mac):
+        print(f"Q30 ({mac}) is not connected.", file=sys.stderr)
+        notify("Q30 not connected", f"Could not connect to {mac}", urgency="critical")
+        return 1
+
+    if arguments.action == "menu":
+        return command_menu(mac)
+    if arguments.action == "status":
+        return command_status(mac)
+    return command_set(mac, arguments.action)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
